@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Neon Serpent</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #04060f; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+  #wrap { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    color: #e8fff6; background: rgba(2, 6, 18, 0.55); z-index: 5;
+    padding: 24px; pointer-events: none;
+  }
+  .overlay h1 {
+    font-size: clamp(44px, 9vw, 96px); font-weight: 800; letter-spacing: 0.08em;
+    color: #39ff9c;
+    text-shadow: 0 0 18px #39ff9c, 0 0 55px #00e5ff, 0 0 90px #00e5ff;
+  }
+  .overlay h1 .alt { color: #00e5ff; text-shadow: 0 0 18px #00e5ff, 0 0 55px #39ff9c; }
+  .overlay p { margin-top: 14px; font-size: clamp(16px, 3vw, 26px); color: #bfefff; opacity: 0.95; }
+  .overlay .hint { margin-top: 30px; font-size: clamp(14px, 2.4vw, 20px); color: #8fd8ff; animation: pulse 1.6s ease-in-out infinite; }
+  .overlay .keys { margin-top: 18px; font-size: clamp(12px, 2vw, 16px); color: #5f8fa8; }
+  @keyframes pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
+  .hidden { display: none !important; }
+  #feverFlash {
+    position: absolute; inset: 0; pointer-events: none; z-index: 3; opacity: 0;
+    background: radial-gradient(circle at 50% 50%, rgba(255, 215, 0, 0.18), rgba(255, 0, 200, 0.10) 60%, transparent 80%);
+    transition: opacity 0.4s ease;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+  <div id="feverFlash"></div>
+  <div id="startScreen" class="overlay">
+    <h1>NEON <span class="alt">SERPENT</span></h1>
+    <p>Eat the glowing orbs. Grow longer.<br>Grab gold — go <b style="color:#ffd700">FEVER</b>.</p>
+    <p class="hint">PRESS ANY KEY OR TAP TO PLAY</p>
+    <p class="keys">Arrows / WASD to steer &nbsp;·&nbsp; swipe on touch &nbsp;·&nbsp; M to mute &nbsp;·&nbsp; 3 lives</p>
+  </div>
+  <div id="overScreen" class="overlay hidden">
+    <h1>GAME OVER</h1>
+    <p id="finalScore">Score 0</p>
+    <p id="finalBest">Best 0</p>
+    <p class="hint">PRESS R OR TAP TO PLAY AGAIN</p>
+  </div>
+</div>
+<script>
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Neon Serpent — a tiny glowing snake game.
+// Grid movement with smooth interpolation, wrapping walls, 3 lives,
+// golden orbs that trigger FEVER, and a steering AI for ?autoplay=1.
+// ---------------------------------------------------------------------------
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const startScreen = document.getElementById("startScreen");
+const overScreen = document.getElementById("overScreen");
+const finalScoreEl = document.getElementById("finalScore");
+const finalBestEl = document.getElementById("finalBest");
+const feverFlash = document.getElementById("feverFlash");
+
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get("autoplay") === "1";
+
+const BEST_KEY = "neon-serpent-best";
+let best = 0;
+try { best = parseInt(localStorage.getItem(BEST_KEY) || "0", 10) || 0; } catch (e) { best = 0; }
+
+// --- grid ---------------------------------------------------------------
+const COLS = 22;
+const ROWS = 22;
+let cell = 24;          // px per cell, recomputed on resize
+let offsetX = 0, offsetY = 0;
+let viewW = 0, viewH = 0;
+let dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  viewW = window.innerWidth;
+  viewH = window.innerHeight;
+  canvas.width = Math.floor(viewW * dpr);
+  canvas.height = Math.floor(viewH * dpr);
+  canvas.style.width = viewW + "px";
+  canvas.style.height = viewH + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // Leave room at the top for the HUD, then fit the square board.
+  const hudH = Math.max(56, Math.min(96, viewH * 0.055));
+  const availW = viewW;
+  const availH = viewH - hudH - 12;
+  cell = Math.floor(Math.min(availW / COLS, availH / ROWS));
+  offsetX = Math.floor((availW - cell * COLS) / 2);
+  offsetY = Math.floor(hudH + (availH - cell * ROWS) / 2);
+}
+window.addEventListener("resize", resize);
+resize();
+
+// --- state --------------------------------------------------------------
+const STATE = { MENU: 0, PLAYING: 1, OVER: 2 };
+let state = STATE.MENU;
+
+let snake = [];        // array of {x, y} grid cells, head first
+let prevSnake = [];    // positions one tick ago, for interpolation
+let dir = { x: 1, y: 0 };
+let pendingDir = { x: 1, y: 0 };
+let orbs = [];         // {x, y, gold, born}
+let score = 0;
+let lives = 3;
+let eaten = 0;
+let feverUntil = 0;    // performance.now() timestamp
+let tickMs = 150;      // ms per step; shrinks as you eat
+let lastTick = 0;
+let particles = [];    // {x, y, vx, vy, life, color, size}
+let floaters = [];     // {x, y, text, life, color}
+let muted = false;
+let shake = 0;
+let spawnFlash = 0;    // brief invulnerability glow after respawn
+
+// --- audio --------------------------------------------------------------
+let audioCtx = null;
+function beep(freq, dur, type, vol) {
+  if (muted) return;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type || "sine";
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* audio is best-effort */ }
+}
+const sfxEat = () => beep(660 + Math.min(eaten, 24) * 18, 0.09, "sine", 0.14);
+const sfxGold = () => { beep(880, 0.12, "triangle", 0.16); setTimeout(() => beep(1320, 0.18, "triangle", 0.16), 90); };
+const sfxHurt = () => beep(140, 0.25, "sawtooth", 0.14);
+const sfxOver = () => { beep(330, 0.3, "square", 0.10); setTimeout(() => beep(220, 0.45, "square", 0.10), 220); };
+
+// --- helpers ------------------------------------------------------------
+function wrap(v, max) { return ((v % max) + max) % max; }
+function randCell() { return { x: Math.floor(Math.random() * COLS), y: Math.floor(Math.random() * ROWS) }; }
+function cellFree(p) {
+  if (snake.some(s => s.x === p.x && s.y === p.y)) return false;
+  if (orbs.some(o => o.x === p.x && o.y === p.y)) return false;
+  return true;
+}
+function isFever(now) { return now < feverUntil; }
+function feverLeft(now) { return Math.max(0, feverUntil - now); }
+
+function spawnOrb(gold) {
+  for (let tries = 0; tries < 200; tries++) {
+    const p = randCell();
+    if (cellFree(p)) {
+      orbs.push({ x: p.x, y: p.y, gold: !!gold, born: performance.now() });
+      return;
+    }
+  }
+}
+function ensureOrbs() {
+  // Keep 3 normal orbs on the board; gold appears rarely on its own.
+  let normal = orbs.filter(o => !o.gold).length;
+  while (normal < 3) { spawnOrb(false); normal++; }
+  if (!orbs.some(o => o.gold) && Math.random() < 0.02) spawnOrb(true);
+}
+
+function resetGame() {
+  const cx = Math.floor(COLS / 2), cy = Math.floor(ROWS / 2);
+  snake = [{ x: cx, y: cy }, { x: cx - 1, y: cy }, { x: cx - 2, y: cy }];
+  prevSnake = snake.map(s => ({ ...s }));
+  dir = { x: 1, y: 0 };
+  pendingDir = { x: 1, y: 0 };
+  orbs = [];
+  score = 0;
+  lives = 3;
+  eaten = 0;
+  feverUntil = 0;
+  tickMs = 150;
+  particles = [];
+  floaters = [];
+  spawnFlash = 0;
+  ensureOrbs();
+}
+
+function burst(px, py, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 60 + Math.random() * 180;
+    particles.push({
+      x: px, y: py,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 0.5 + Math.random() * 0.35, maxLife: 0.85,
+      color, size: 2 + Math.random() * 3.5
+    });
+  }
+}
+
+function addFloater(px, py, text, color) {
+  floaters.push({ x: px, y: py, text, life: 1, color });
+}
+
+// --- game step ----------------------------------------------------------
+function step(now) {
+  dir = pendingDir;
+  prevSnake = snake.map(s => ({ ...s }));
+
+  const head = snake[0];
+  const nx = wrap(head.x + dir.x, COLS);
+  const ny = wrap(head.y + dir.y, ROWS);
+
+  // Self collision: ignore the tail cell, it moves away this tick.
+  const body = snake.slice(0, -1);
+  const hitSelf = body.some(s => s.x === nx && s.y === ny) && spawnFlash <= 0;
+  if (hitSelf) {
+    lives--;
+    shake = 12;
+    sfxHurt();
+    burst((nx + 0.5) * cell + offsetX, (ny + 0.5) * cell + offsetY, "#ff4d6d", 26);
+    if (lives <= 0) {
+      gameOver();
+      return;
+    }
+    // Respawn in the centre, keep score, brief invulnerability.
+    const cx = Math.floor(COLS / 2), cy = Math.floor(ROWS / 2);
+    snake = [{ x: cx, y: cy }, { x: cx - 1, y: cy }, { x: cx - 2, y: cy }];
+    prevSnake = snake.map(s => ({ ...s }));
+    dir = { x: 1, y: 0 };
+    pendingDir = { x: 1, y: 0 };
+    spawnFlash = 2000;
+    return;
+  }
+
+  snake.unshift({ x: nx, y: ny });
+
+  // Eat?
+  const orbIdx = orbs.findIndex(o => o.x === nx && o.y === ny);
+  if (orbIdx >= 0) {
+    const orb = orbs.splice(orbIdx, 1)[0];
+    const px = (nx + 0.5) * cell + offsetX;
+    const py = (ny + 0.5) * cell + offsetY;
+    eaten++;
+    if (orb.gold) {
+      feverUntil = now + 8000;
+      score += isFever(now) ? 100 : 50;
+      addFloater(px, py - 10, "FEVER! +50", "#ffd700");
+      burst(px, py, "#ffd700", 34);
+      sfxGold();
+    } else {
+      score += isFever(now) ? 20 : 10;
+      addFloater(px, py - 10, isFever(now) ? "+20" : "+10", isFever(now) ? "#ffd700" : "#4dffc3");
+      burst(px, py, "#00e5ff", 16);
+      sfxEat();
+    }
+    tickMs = Math.max(72, 150 - eaten * 2.2);
+  } else {
+    snake.pop();
+  }
+
+  ensureOrbs();
+}
+
+function gameOver() {
+  state = STATE.OVER;
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) { /* ignore */ }
+  }
+  finalScoreEl.textContent = "Score " + score + (score >= best && score > 0 ? "  ·  NEW BEST!" : "");
+  finalBestEl.textContent = "Best " + best;
+  overScreen.classList.remove("hidden");
+  sfxOver();
+}
+
+function startGame() {
+  resetGame();
+  state = STATE.PLAYING;
+  startScreen.classList.add("hidden");
+  overScreen.classList.add("hidden");
+  lastTick = performance.now();
+}
+
+// --- autoplay AI --------------------------------------------------------
+// Steer toward the nearest orb while refusing moves that would hit the body
+// (walls wrap, so only the body is dangerous). Prefers gold when fever is off.
+function aiSteer() {
+  if (!orbs.length) return;
+  const head = snake[0];
+  let target = orbs[0];
+  let bestScore = Infinity;
+  for (const o of orbs) {
+    const d = Math.abs(o.x - head.x) + Math.abs(o.y - head.y);
+    const s = d - (o.gold ? 6 : 0);
+    if (s < bestScore) { bestScore = s; target = o; }
+  }
+  const options = [
+    { x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 }
+  ];
+  // Never reverse into the neck.
+  const neck = snake[1];
+  const safe = options.filter(o => !(neck && head.x + o.x === neck.x && head.y + o.y === neck.y));
+  let pick = null, pickScore = Infinity;
+  for (const o of safe) {
+    const nx = wrap(head.x + o.x, COLS);
+    const ny = wrap(head.y + o.y, ROWS);
+    // Avoid body cells (tail moves away, so ignore the last segment).
+    const body = snake.slice(0, -1);
+    if (body.some(s => s.x === nx && s.y === ny)) continue;
+    // Score: wrapped distance to target, plus a small penalty for hugging
+    // the body so the snake does not trap itself in a corner.
+    let dx = Math.abs(nx - target.x); dx = Math.min(dx, COLS - dx);
+    let dy = Math.abs(ny - target.y); dy = Math.min(dy, ROWS - dy);
+    let sc = dx + dy;
+    for (const s of body) {
+      const bx = Math.abs(nx - s.x), by = Math.abs(ny - s.y);
+      if (bx + by === 1) sc += 0.6;
+    }
+    if (sc < pickScore) { pickScore = sc; pick = o; }
+  }
+  if (pick) pendingDir = pick;
+}
+
+// --- input --------------------------------------------------------------
+function setDir(x, y) {
+  // No instant 180° reversal.
+  if (x === -dir.x && y === -dir.y) return;
+  pendingDir = { x, y };
+}
+const KEY_DIRS = {
+  ArrowUp: [0, -1], KeyW: [0, -1],
+  ArrowDown: [0, 1], KeyS: [0, 1],
+  ArrowLeft: [-1, 0], KeyA: [-1, 0],
+  ArrowRight: [1, 0], KeyD: [1, 0]
+};
+window.addEventListener("keydown", (e) => {
+  if (e.code === "KeyM") { muted = !muted; return; }
+  if (e.code === "KeyR" && state === STATE.OVER) { startGame(); return; }
+  if (KEY_DIRS[e.code]) {
+    e.preventDefault();
+    if (state === STATE.MENU) startGame();
+    else if (state === STATE.PLAYING) setDir(KEY_DIRS[e.code][0], KEY_DIRS[e.code][1]);
+    return;
+  }
+  if (state === STATE.MENU) startGame();
+  else if (state === STATE.OVER) startGame();
+});
+
+let touchStart = null;
+canvas.addEventListener("touchstart", (e) => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  touchStart = { x: t.clientX, y: t.clientY };
+}, { passive: false });
+canvas.addEventListener("touchend", (e) => {
+  e.preventDefault();
+  if (!touchStart) return;
+  const t = e.changedTouches[0];
+  const dx = t.clientX - touchStart.x;
+  const dy = t.clientY - touchStart.y;
+  touchStart = null;
+  if (state === STATE.MENU || state === STATE.OVER) { startGame(); return; }
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < 24) return;
+  if (Math.abs(dx) > Math.abs(dy)) setDir(dx > 0 ? 1 : -1, 0);
+  else setDir(0, dy > 0 ? 1 : -1);
+}, { passive: false });
+canvas.addEventListener("mousedown", () => {
+  if (state === STATE.MENU || state === STATE.OVER) startGame();
+});
+
+// --- rendering ----------------------------------------------------------
+function cellCenter(p) { return { x: offsetX + (p.x + 0.5) * cell, y: offsetY + (p.y + 0.5) * cell }; }
+
+function drawBackground(now) {
+  ctx.fillStyle = "#04060f";
+  ctx.fillRect(0, 0, viewW, viewH);
+  // Subtle grid.
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.05)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= COLS; x++) {
+    ctx.moveTo(offsetX + x * cell, offsetY);
+    ctx.lineTo(offsetX + x * cell, offsetY + ROWS * cell);
+  }
+  for (let y = 0; y <= ROWS; y++) {
+    ctx.moveTo(offsetX, offsetY + y * cell);
+    ctx.lineTo(offsetX + COLS * cell, offsetY + y * cell);
+  }
+  ctx.stroke();
+  // Board frame.
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.22)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(offsetX - 1, offsetY - 1, COLS * cell + 2, ROWS * cell + 2);
+  // Faint drifting stars behind the board.
+  for (let i = 0; i < 26; i++) {
+    const sx = ((i * 173) % viewW);
+    const sy = ((i * 311 + Math.floor(now / 60) % 40) % viewH);
+    ctx.fillStyle = "rgba(160, 220, 255, " + (0.05 + (i % 3) * 0.03) + ")";
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+}
+
+function drawHUD(now) {
+  const pad = Math.max(14, viewW * 0.03);
+  const top = Math.max(18, viewH * 0.022);
+  const big = Math.max(20, Math.min(34, viewW * 0.045));
+  ctx.textBaseline = "top";
+  // Score (left).
+  ctx.fillStyle = "#e8fff6";
+  ctx.font = "800 " + big + "px 'Segoe UI', system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("SCORE " + score, pad, top);
+  // Best (centre-left, smaller).
+  ctx.fillStyle = "#7fb8d8";
+  ctx.font = "600 " + Math.round(big * 0.62) + "px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText("BEST " + best, pad, top + big + 6);
+  // Lives (right) as hearts.
+  ctx.textAlign = "right";
+  ctx.font = big + "px 'Segoe UI', system-ui, sans-serif";
+  let hearts = "";
+  for (let i = 0; i < 3; i++) hearts += i < lives ? "♥" : "♡";
+  ctx.fillStyle = "#ff4d6d";
+  ctx.shadowColor = "#ff4d6d"; ctx.shadowBlur = 12;
+  ctx.fillText(hearts, viewW - pad, top);
+  ctx.shadowBlur = 0;
+  // FEVER indicator (right, under lives).
+  if (isFever(now)) {
+    const secs = (feverLeft(now) / 1000).toFixed(1);
+    const pulse = 0.75 + 0.25 * Math.sin(now / 90);
+    ctx.fillStyle = "rgba(255, 215, 0, " + pulse + ")";
+    ctx.font = "800 " + Math.round(big * 0.72) + "px 'Segoe UI', system-ui, sans-serif";
+    ctx.shadowColor = "#ffd700"; ctx.shadowBlur = 16;
+    ctx.fillText("🔥 FEVER " + secs + "s", viewW - pad, top + big + 6);
+    ctx.shadowBlur = 0;
+  }
+}
+
+function drawOrbs(now) {
+  for (const o of orbs) {
+    const c = cellCenter(o);
+    const pulse = 1 + 0.18 * Math.sin(now / 220 + o.x * 1.7 + o.y);
+    const r = (o.gold ? cell * 0.34 : cell * 0.26) * pulse;
+    if (o.gold) {
+      ctx.save();
+      ctx.shadowColor = "#ffd700"; ctx.shadowBlur = 26;
+      const g = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, r * 2.2);
+      g.addColorStop(0, "#fff7cc");
+      g.addColorStop(0.35, "#ffd700");
+      g.addColorStop(1, "rgba(255, 180, 0, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(c.x, c.y, r * 2.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#fff3a0";
+      ctx.beginPath(); ctx.arc(c.x, c.y, r, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.shadowColor = "#00e5ff"; ctx.shadowBlur = 18;
+      const g = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, r * 2);
+      g.addColorStop(0, "#eaffff");
+      g.addColorStop(0.4, "#00e5ff");
+      g.addColorStop(1, "rgba(0, 229, 255, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(c.x, c.y, r * 2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#dfffff";
+      ctx.beginPath(); ctx.arc(c.x, c.y, r * 0.7, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+
+function drawSnake(now, alpha) {
+  const fever = isFever(now);
+  const n = snake.length;
+  for (let i = n - 1; i >= 0; i--) {
+    const cur = snake[i];
+    const prev = prevSnake[i] || cur;
+    // Interpolate between previous and current cell (handles wrap jumps).
+    let dx = cur.x - prev.x, dy = cur.y - prev.y;
+    if (dx > 1) dx = -COLS + 1; else if (dx < -1) dx = COLS - 1;
+    if (dy > 1) dy = -ROWS + 1; else if (dy < -1) dy = ROWS - 1;
+    const ix = prev.x + dx * alpha;
+    const iy = prev.y + dy * alpha;
+    const px = offsetX + (ix + 0.5) * cell;
+    const py = offsetY + (iy + 0.5) * cell;
+    const t = i / Math.max(1, n - 1); // 0 head -> 1 tail
+    const r = cell * (0.46 - t * 0.16);
+    let color;
+    if (fever) {
+      const hue = (now / 12 + i * 14) % 360;
+      color = "hsl(" + hue + ", 100%, 60%)";
+    } else if (i === 0) {
+      color = "#7dffb0";
+    } else {
+      color = t < 0.5 ? "#2ee887" : "#00c8a0";
+    }
+    ctx.save();
+    ctx.shadowColor = fever ? color : "#39ff9c";
+    ctx.shadowBlur = i === 0 ? 24 : 14;
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    if (i === 0) {
+      // Eyes look in the direction of travel.
+      const ex = dir.x, ey = dir.y;
+      const perpX = -ey, perpY = ex;
+      const eo = r * 0.42, fo = r * 0.35;
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = "#04140a";
+        ctx.beginPath();
+        ctx.arc(px + ex * fo + perpX * eo * s, py + ey * fo + perpY * eo * s, r * 0.22, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+}
+
+function drawParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.96; p.vy *= 0.96;
+    ctx.globalAlpha = Math.min(1, p.life / p.maxLife * 1.6);
+    ctx.fillStyle = p.color;
+    ctx.shadowColor = p.color; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawFloaters(dt) {
+  ctx.textAlign = "center";
+  ctx.font = "800 " + Math.max(16, cell * 0.62) + "px 'Segoe UI', system-ui, sans-serif";
+  for (let i = floaters.length - 1; i >= 0; i--) {
+    const f = floaters[i];
+    f.life -= dt * 0.9;
+    if (f.life <= 0) { floaters.splice(i, 1); continue; }
+    f.y -= 34 * dt;
+    ctx.globalAlpha = Math.min(1, f.life * 1.4);
+    ctx.fillStyle = f.color;
+    ctx.shadowColor = f.color; ctx.shadowBlur = 10;
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+}
+
+// --- main loop ----------------------------------------------------------
+let lastFrame = performance.now();
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastFrame) / 1000);
+  lastFrame = now;
+  if (shake > 0) shake = Math.max(0, shake - dt * 40);
+
+  if (state === STATE.PLAYING) {
+    if (spawnFlash > 0) spawnFlash -= dt * 1000;
+    if (AUTOPLAY) aiSteer();
+    const speedMs = isFever(now) ? tickMs * 0.62 : tickMs;
+    if (now - lastTick >= speedMs) {
+      lastTick = now;
+      step(now);
+    }
+  }
+
+  const alpha = state === STATE.PLAYING
+    ? Math.min(1, (now - lastTick) / (isFever(now) ? tickMs * 0.62 : tickMs))
+    : 1;
+
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  drawBackground(now);
+  drawOrbs(now);
+  drawSnake(now, alpha);
+  drawParticles(dt);
+  drawFloaters(dt);
+  drawHUD(now);
+  ctx.restore();
+
+  // FEVER screen glow.
+  const fever = state === STATE.PLAYING && isFever(now);
+  feverFlash.style.opacity = fever ? "1" : "0";
+
+  requestAnimationFrame(frame);
+}
+
+resetGame();
+// Read-only handle for automated playtests (score, lives, state).
+window.NEON_SERPENT = {
+  get score() { return score; },
+  get best() { return best; },
+  get lives() { return lives; },
+  get state() { return state; },
+  get fever() { return isFever(performance.now()); },
+  get length() { return snake.length; }
+};
+if (AUTOPLAY) startGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
